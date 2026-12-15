@@ -44,7 +44,7 @@ from wechatauto.logger import wxlog
 
 PAGE_SZ = 4096
 RESERVE_SZ = 80  # IV(16) + HMAC(64)
-STAMP_VERSION = 3  # v3: stamp 内 mtime 改用 %r 完整精度（%f 只留 6 位小数，与 Windows 7 位小数比较恒不等→每秒重建缓存→磁盘 50MB/s 读+写）
+STAMP_VERSION = 4  # v4: _merge_wal 不再按物理预分配大小改文件头页数、无 salt 匹配帧时直接跳过（v3: stamp 内 mtime 改用 %r 完整精度（%f 只留 6 位小数，与 Windows 7 位小数比较恒不等→每秒重建缓存→磁盘 50MB/s 读+写））
 CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
 CONFIG_XOR_MASK = bytes.fromhex(
     "d2c7442458020000004889442450488b"
@@ -1980,7 +1980,6 @@ class WeChatDB:
             return 0
         out = open(dst, "r+b")
         try:
-            db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
             max_pgno = 0
             last = from_frame
             with open(wal_path, "rb") as wal:
@@ -1993,13 +1992,22 @@ class WeChatDB:
                 # 半截页覆盖主库；quick_check 虽能事后发现，但会白白全量重建。
                 # 一个提交帧都找不到时保留旧的「全合并」行为，兼容异常 WAL。
                 last_commit = -1
+                salt_frames = 0
                 for i in range(from_frame, n):
                     wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
                     hdr = wal.read(24)
                     if len(hdr) < 24:
                         break
-                    if hdr[8:16] == wal_salt and struct.unpack(">I", hdr[4:8])[0]:
-                        last_commit = i
+                    if hdr[8:16] == wal_salt:
+                        salt_frames += 1
+                        if struct.unpack(">I", hdr[4:8])[0]:
+                            last_commit = i
+                # 一个 salt 匹配帧都没有 = 微信已 checkpoint 过，WAL 里全是上一代
+                # 残留帧，主库本身已包含它们。此时**什么都不该做**：既不合并，也
+                # 不能改文件头页数（以前会按物理预分配大小把页数改大，quick_check
+                # 随即报「Page N: never used」，被误判成合并失败）。
+                if salt_frames == 0:
+                    return from_frame
                 merge_end = last_commit + 1 if last_commit >= 0 else n
                 for i in range(from_frame, merge_end):
                     wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
@@ -2026,11 +2034,14 @@ class WeChatDB:
                     out.write(pt)
                     max_pgno = max(max_pgno, pgno)
             out.flush()
-            db_pages = (os.path.getsize(dst) + 4095) // PAGE_SZ
             out.seek(0)
             page1 = out.read(PAGE_SZ)
             hdr_pages = struct.unpack(">I", page1[28:32])[0]
-            new_pages = max(hdr_pages, max_pgno, db_pages)
+            # 页数只能取「文件头记录的逻辑页数」和「本次实际写入的最大页号」，
+            # 不能用物理文件大小：WCDB 会把主库预分配得远大于逻辑大小
+            # （实测 message_0.db 物理 7680 页、头里只有 33 页），按物理大小
+            # 改头会让 quick_check 报出一大片 "Page N: never used"。
+            new_pages = max(hdr_pages, max_pgno)
             if new_pages != hdr_pages:
                 page1 = page1[:28] + struct.pack(">I", new_pages) + page1[32:]
                 out.seek(0)
