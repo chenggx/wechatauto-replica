@@ -122,17 +122,63 @@ def resolve_chat(db, who):
     return who, who
 
 
+def _emoji_name(xml):
+    """从表情 XML 的 ``desc`` 取中文名（base64 的 protobuf：{key,value} 列表）。
+
+    取不到返回空串。``desc`` 里的 key 是语言码（zh_cn / zh_tw / default），
+    zh_cn 优先，其次 default。
+    """
+    import base64
+    import re
+    # 群消息里 XML 属性可能写成 ``desc = "..."``（等号两边带空格）。
+    m = re.search(r'\bdesc\s*=\s*"([^"]+)"', xml)
+    if not m:
+        return ""
+
+    def fields(buf):
+        out, i = [], 0
+        while i < len(buf):
+            tag = buf[i]
+            i += 1
+            if (tag & 7) != 2 or i >= len(buf):
+                break
+            ln = buf[i]
+            i += 1
+            out.append((tag >> 3, buf[i:i + ln]))
+            i += ln
+        return out
+
+    try:
+        blob = base64.b64decode(m.group(1))
+    except Exception:
+        return ""
+    names = {}
+    for f, item in fields(blob):
+        if f != 1:
+            continue
+        kv = dict(fields(item))
+        key = (kv.get(1) or b"").decode("utf-8", "replace")
+        val = (kv.get(2) or b"").decode("utf-8", "replace")
+        if key and val:
+            names[key] = val
+    return names.get("zh_cn") or names.get("default") or ""
+
+
 def _body(m):
     """正文一行话。视频/文件/引用这类正文是整段 XML，直接打出来满屏都是标签。"""
     b = (m.get("content") or "").replace("\n", " ")
     if b.startswith("<?xml") or b.startswith("<msg>"):
         import re
+        if "<emoji" in b:
+            # 表情的正文只有属性、没有文本；名字藏在 desc 里（base64 protobuf）。
+            # 类型前缀由调用方（_fmt_line）统一加，这里只给名字。
+            return "[%s]" % (_emoji_name(b) or "表情")
         txt = " ".join(re.sub(r"<[^>]+>", " ", b).split())[:80]
         if not txt:
             # videomsg / appmsg 这一类信息全在属性上，刮标签刮不到东西
-            at = dict(re.findall(r'\b(\w+)="([^"]{1,40})"', b))
+            at = dict(re.findall(r'\b(\w+)\s*=\s*"([^"]{1,40})"', b))
             txt = " ".join("%s=%s" % (k, at[k]) for k in
-                           ("playlength", "length", "size", "title", "des")
+                           ("playlength", "length", "size", "title", "desc")
                            if k in at)[:80]
         return ("[非文本正文] %s" % txt).strip()
     return b[:400]

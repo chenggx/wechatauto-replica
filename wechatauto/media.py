@@ -3070,8 +3070,51 @@ class MediaDownloader:
         return self._write_decrypted(self.decrypt_image(path_got, aes_key, xor_key),
                                      "%s_%s" % (user, local_id), save_dir)
 
+    def download_emoji(self, user: str, local_id: int,
+                       save_dir: Optional[str] = None,
+                       shard: Optional[str] = None) -> Optional[str]:
+        """下载动画表情（``local_type=47``）的图片/动图，返回落盘路径。
+
+        表情不走图片那条解密路线：本地 ``cache/.../Emoticon/<xx>/<md5>`` 那份是
+        另一套加密（用消息里的 aeskey 解不出来），但消息 XML 里的 ``cdnurl``
+        直接就是**明文 GIF/PNG**，用普通 HTTP 就能取到，且不需要登录凭证。
+        实测三个账号、多个群的表情均如此（240x240 五帧 GIF 等）。
+
+        Returns:
+            保存路径；本机既无 URL 也下不到时返回 ``None``。
+        """
+        row = self.db.get_message_row(user, local_id, local_type=47, shard=shard)
+        if not row or row["local_type"] != 47:
+            return None
+        raw = row.get("content")
+        text = self.db._friendly_content(raw, "动画表情") if isinstance(raw, bytes) else raw
+        if not isinstance(text, str) or "<emoji" not in text:
+            return None
+
+        # 群消息里的 XML 会写成 ``cdnurl = "..."``（等号两边带空格），
+        # 按 ``\b(\w+)="`` 严格匹配会整条漏掉，必须允许空白。
+        attrs = dict(re.findall(r'\b(\w+)\s*=\s*"([^"]*)"', text))
+        md5 = (attrs.get("md5") or "").strip().lower()
+        urls = [html.unescape(u) for u in (attrs.get("cdnurl"), attrs.get("thumburl")) if u]
+
+        import urllib.request
+        for url in urls:
+            try:
+                req = urllib.request.Request(
+                    url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0)"})
+                data = urllib.request.urlopen(req, timeout=20).read()
+            except Exception as e:
+                wxlog.debug("表情 CDN 拉取失败：%s %s", url[:80], e)
+                continue
+            if data:
+                return self._write_decrypted(data, md5 or ("%s_%s" % (user, local_id)),
+                                             save_dir)
+        wxlog.warning("表情 %s 没有可用的 CDN 地址或全部下载失败（消息 %s/%s）",
+                      md5 or "?", user, local_id)
+        return None
+
     def download_media(self, user: str, local_id: int, save_dir: Optional[str] = None) -> Optional[str]:
-        """按消息类型自动分发：3 图片 / 34 语音 / 43 视频 / 49 或复合 subtype=6 文件。
+        """按消息类型自动分发：3 图片 / 34 语音 / 43 视频 / 47 动画表情 / 49 或复合 subtype=6 文件。
 
         跨分片下 local_id 可能对应多类型，逐个尝试下载直到成功。
         分发时会带上候选行的 ``shard``，所以拿到的是候选行本身而不是别的分片的同号行。
@@ -3087,6 +3130,8 @@ class MediaDownloader:
                 return self.download_voice(user, local_id, save_dir, shard=sd)
             if t == 43:
                 return self.download_video(user, local_id, save_dir, shard=sd)
+            if t == 47:
+                return self.download_emoji(user, local_id, save_dir, shard=sd)
             if t in _FILE_TYPES:
                 return self.download_file(user, local_id, save_dir, shard=sd)
         return None
