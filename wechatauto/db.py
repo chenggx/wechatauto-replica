@@ -1992,22 +1992,22 @@ class WeChatDB:
                 # 半截页覆盖主库；quick_check 虽能事后发现，但会白白全量重建。
                 # 一个提交帧都找不到时保留旧的「全合并」行为，兼容异常 WAL。
                 last_commit = -1
-                salt_frames = 0
+                salt_seen = False
                 for i in range(from_frame, n):
                     wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)
                     hdr = wal.read(24)
                     if len(hdr) < 24:
                         break
                     if hdr[8:16] == wal_salt:
-                        salt_frames += 1
+                        salt_seen = True
                         if struct.unpack(">I", hdr[4:8])[0]:
                             last_commit = i
                 # 一个 salt 匹配帧都没有 = 微信已 checkpoint 过，WAL 里全是上一代
                 # 残留帧，主库本身已包含它们。此时**什么都不该做**：既不合并，也
                 # 不能改文件头页数（以前会按物理预分配大小把页数改大，quick_check
                 # 随即报「Page N: never used」，被误判成合并失败）。
-                if salt_frames == 0:
-                    return from_frame
+                if not salt_seen:
+                    return last
                 merge_end = last_commit + 1 if last_commit >= 0 else n
                 for i in range(from_frame, merge_end):
                     wal.seek(self.WAL_HEADER_SZ + i * self.WAL_FRAME_SZ)

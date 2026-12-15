@@ -1314,6 +1314,7 @@ class WeChat(Chat, Listener):
             self._moment_api = None
         return self._moment_api
 
+    @uilock
     def RestoreWindow(self) -> WxResponse:
         """检测微信窗口是否最小化到任务栏或隐藏到托盘，需要时自动恢复显示。
 
@@ -1325,12 +1326,12 @@ class WeChat(Chat, Listener):
             WxResponse：成功表示主窗口当前可见且未最小化。
         """
         try:
-            if self._gui.restore_window():
-                return WxResponse.success('微信窗口已显示')
+            ok = self._gui.restore_window()
         except Exception as e:
             wxlog.debug(f'RestoreWindow 失败：{e}')
             return WxResponse.failure(f'恢复微信窗口失败：{e}')
-        return WxResponse.failure('恢复微信窗口失败')
+        return (WxResponse.success('微信窗口已显示') if ok
+                else WxResponse.failure('恢复微信窗口失败'))
 
     def SwitchToMoments(self) -> bool:
         """切换到朋友圈页面（UIA 控件点击导航栏“朋友圈”按钮）。
