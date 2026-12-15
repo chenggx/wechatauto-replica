@@ -777,6 +777,16 @@ moments.Publish("提醒一下", remind="程")                        # 提醒谁
 演示：`python -m wechatauto.demo_publish_moment "文字" [--media a.jpg b.mp4] [--privacy 公开|私密|谁可以看|不给谁看] [--audience 名字] [--remind 名字]`
 （联系人按显示名选择，走选择窗口的“朋友”页；不支持按标签选择）。
 
+窗口最小化到任务栏或隐藏到托盘时，也可在任意操作前单独调用：
+
+```python
+wx.RestoreWindow()      # 检测最小化/托盘并恢复显示（成功后返回 WxResponse）
+```
+
+`SwitchToMoments`（以及所有经 `bring_to_front` 置前的操作）会自动调用同一恢复
+逻辑；底层等价于 `WeChatGUI.restore_window()`。窗口已正常显示时该方法不抢焦点、
+不做动作。
+
 ---
 
 ## 8. 多账号 / Multi-account
@@ -1131,7 +1141,7 @@ wechatauto forward --label 同学 --chat 文件传输助手 --match "测试文�
 
 ### Q4: 发送失败 / sending fails
 
-- 微信窗口需可见（不能锁屏/最小化到托盘）/ window must be visible
+- 微信窗口需可见（不能锁屏；经 `bring_to_front` 置前的操作会自动从最小化/托盘恢复）/ window must be visible (auto-restored from taskbar/tray)
 - 锁屏或窗口不可响应时发送会安全失败
 - 换用 `verify=True` 获得回读确认
 - 「消息已操作发送，但数据库未确认（等了 8s）」这句里的 **8 秒和轮询间隔都可调**：

@@ -525,6 +525,13 @@ class WeChatGUI:
         self._main_title = title          # 失联重挂时按同一标题重找
         self.main_hwnd = hwnd or self._find_main_window(title)
         if not self.main_hwnd:
+            # 最小化到托盘时主窗口不可见（IsWindowVisible=False），默认查找
+            # 只扫可见窗口会找不到；按隐藏窗口定位后再让微信自己恢复显示。
+            self.main_hwnd = self._find_main_window(title, visible_only=False)
+            if self.main_hwnd and self._unhide_main_window():
+                wxlog.info(f'检测到微信隐藏到托盘，已自动恢复主窗口'
+                           f'（hwnd={self.main_hwnd}）')
+        if not self.main_hwnd:
             raise RuntimeError('未找到微信主窗口，请确认微信已登录并运行')
         self.render_hwnd = self._find_render_window(self.main_hwnd)
         if not self.render_hwnd:
@@ -574,15 +581,20 @@ class WeChatGUI:
             ctypes.windll.kernel32.CloseHandle(h)
         return ''
 
-    def _looks_like_main_window(self, hwnd: int) -> bool:
+    def _looks_like_main_window(self, hwnd: int,
+                                require_visible: bool = True) -> bool:
         """多特征联合判断是否为微信主窗口（类名只是软条件之一）。
 
         特征：标题含微信关键字 / 类名前缀 Qt51514QWindowIcon* /
         进程名为 weixin.exe / 可见 / 尺寸 >= MIN_WINDOW_SIZE。任一项都不
         单独成立，评分（权重和）>=5 才认可，防止 Qt 升级改名后失效。
+
+        Args:
+            require_visible: False 时不再要求窗口可见——隐藏到托盘的主窗口
+                仍是同一个窗口，只是 ``IsWindowVisible`` 为假。
         """
         u = self._input._user32
-        if not u.IsWindow(hwnd) or not u.IsWindowVisible(hwnd):
+        if not u.IsWindow(hwnd) or (require_visible and not u.IsWindowVisible(hwnd)):
             return False
         buf = ctypes.create_unicode_buffer(256)
         cls = ctypes.create_unicode_buffer(256)
@@ -604,19 +616,130 @@ class WeChatGUI:
             score += 2
         return score >= 5
 
-    def _find_main_window(self, title: str) -> int:
+    def _unhide_main_window(self) -> bool:
+        """把最小化/隐藏到托盘的主窗口恢复显示，返回恢复后是否可见且未最小化。
+
+        托盘隐藏优先点任务栏图标（让微信自己重建内部控件树）；点不到时退化为
+        外部 ``ShowWindow``，只保证顶层壳可见。
+        """
+        u = self._input._user32
+        hidden = not bool(u.IsWindowVisible(self.main_hwnd))
+        if not (hidden and self._show_hidden_window_via_tray(self.main_hwnd)):
+            _restore_keep_maximize(u, self.main_hwnd)
+        return (bool(u.IsWindowVisible(self.main_hwnd))
+                and not bool(u.IsIconic(self.main_hwnd)))
+
+    def _taskbar_tray_icon(self):
+        """在任务栏托盘（含溢出区）里找微信图标控件，找不到返回 None。"""
+        from wechatauto.uia_driver import _find_by
+        from wechatauto.utils.win32 import GetAllWindows
+        import win32gui
+        import uiautomation as _uia
+
+        def _btn_name(node):
+            if (getattr(node, 'ClassName', '') or '') != 'SystemTray.NormalButton':
+                return ''
+            return (getattr(node, 'Name', '') or '').strip()
+
+        def _is_wechat(node):
+            return _btn_name(node) in MAIN_TITLE_KEYWORDS
+
+        def _is_overflow(node):
+            nm = _btn_name(node)
+            return '显示隐藏的图标' in nm or 'Show hidden icons' in nm
+
+        def _hwnds_by_class(names):
+            return [h for h, cls, _ in GetAllWindows()
+                    if cls in names and win32gui.IsWindowVisible(h)]
+
+        def _search(root, pred):
+            try:
+                return _find_by(root, pred, max_depth=12,
+                                deadline=time.monotonic() + 2.0, preorder=True)
+            except Exception:
+                return None
+
+        # 一趟遍历同时记下「微信图标」和「显示隐藏的图标」按钮：
+        # 命中前者立即返回，否则用记下的按钮展开溢出区。
+        overflow_btn = [None]
+
+        def _collect(node):
+            if _is_wechat(node):
+                return True
+            if overflow_btn[0] is None and _is_overflow(node):
+                overflow_btn[0] = node
+            return False
+
+        for h in _hwnds_by_class({'Shell_TrayWnd', 'Shell_SecondaryTrayWnd'}):
+            hit = _search(_uia.ControlFromHandle(h), _collect)
+            if hit is not None:
+                return hit
+        btn = overflow_btn[0]
+        if btn is None:
+            return None
+        try:
+            r = btn.BoundingRectangle
+            if r.right <= r.left or r.bottom <= r.top:
+                return None
+            self._input.real_click((r.left + r.right) // 2,
+                                   (r.top + r.bottom) // 2)
+            # 溢出面板是弹出窗口：轮询等它出现，比固定 sleep 快也更快返回。
+            # 按类名直接找（O(1)），不在轮询里反复枚举全桌面窗口。
+            deadline = time.monotonic() + 0.6
+            while True:
+                for cls in ('TopLevelWindowForOverflowXamlIsland',
+                            'NotifyIconOverflowWindow'):
+                    oh = self._input._user32.FindWindowW(cls, None)
+                    if oh:
+                        icon = _search(_uia.ControlFromHandle(oh), _is_wechat)
+                        if icon is not None:
+                            return icon
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.05)
+        except Exception as e:
+            wxlog.debug(f'展开托盘溢出区失败：{e}')
+            return None
+
+    def _show_hidden_window_via_tray(self, hwnd: int) -> bool:
+        """隐藏到托盘时，点击任务栏微信托盘图标让微信自己恢复窗口与控件树。"""
+        u = self._input._user32
+        try:
+            icon = self._taskbar_tray_icon()
+            if icon is None:
+                return False
+            r = icon.BoundingRectangle
+            if r.right <= r.left or r.bottom <= r.top:
+                return False
+            self._input.real_click((r.left + r.right) // 2,
+                                   (r.top + r.bottom) // 2)
+            deadline = time.time() + 2.5
+            while time.time() < deadline:
+                if u.IsWindowVisible(hwnd):
+                    time.sleep(0.4)
+                    return True
+                time.sleep(0.1)
+        except Exception as e:
+            wxlog.debug(f'点击托盘图标恢复微信失败：{e}')
+        return False
+
+    def _find_main_window(self, title: str, visible_only: bool = True) -> int:
         """多特征兜底定位微信主窗口。
 
         类名前缀不再是硬条件（Qt 升级 Qt51514→Qt6xxx 后会改名），改为在
-        所有可见顶层窗口中按「标题/类名/进程名/可见/尺寸」评分，取最高分。
+        所有顶层窗口中按「标题/类名/进程名/可见/尺寸」评分，取最高分。
         找不到时退回按标题精确查找。
+
+        Args:
+            visible_only: False 时连隐藏到托盘的主窗口一起扫（``IsWindowVisible``
+                为假但句柄仍在），供 ``__init__`` 定位未显示的微信。
         """
         u = self._input._user32
         scored = []
         cb_ref = []
 
         def _cb(h, lp):
-            if not u.IsWindowVisible(h):
+            if visible_only and not u.IsWindowVisible(h):
                 return True
             buf = ctypes.create_unicode_buffer(256)
             cls = ctypes.create_unicode_buffer(256)
@@ -641,18 +764,25 @@ class WeChatGUI:
                         or (w < ht and ht >= MIN_WINDOW_PORTRAIT):
                     score += 2
                 if score >= 5:
-                    scored.append((score, w * ht, h))
+                    # 排序键优先级：可见 > 标题精确等于 title > 评分 > 面积。
+                    # 托盘隐藏时 weixin.exe 还有若干同名同分类的隐藏次窗口
+                    # （标题 'Weixin'、440x642），评分与主窗口完全相同；微信
+                    # 最小化后主窗口矩形退化，只靠面积会选错，必须让可见和
+                    # 精确标题先决。
+                    visible = u.IsWindowVisible(h)
+                    scored.append((visible, title_text == title, score,
+                                   w * ht, h))
             return True
 
         CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
         cb_ref.append(CB(_cb))
         u.EnumWindows(cb_ref[0], 0)
         if scored:
-            scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
-            return scored[0][2]
+            scored.sort(key=lambda t: t[:4], reverse=True)
+            return scored[0][4]
         # 完全找不到时退回按标题精确查找
         hwnd = u.FindWindowW(None, title)
-        if hwnd and self._looks_like_main_window(hwnd):
+        if hwnd and self._looks_like_main_window(hwnd, visible_only):
             return hwnd
         return 0
 
@@ -970,7 +1100,8 @@ class WeChatGUI:
         里面），这里只补"重新找到新主窗口"这一步——此前长驻进程在这类
         失联后永远 is_alive()==False，只能整对象重建。
         """
-        hwnd = self._find_main_window(getattr(self, '_main_title', WX_MAIN_WIN_TITLE))
+        hwnd = self._find_main_window(
+            getattr(self, '_main_title', WX_MAIN_WIN_TITLE), visible_only=False)
         if not hwnd:
             wxlog.warning('主窗口失联且未能重新定位（微信未运行？）')
             return False
@@ -1012,6 +1143,28 @@ class WeChatGUI:
     # ------------------------------------------------------------------
     # 前台与可用性
     # ------------------------------------------------------------------
+    def restore_window(self) -> bool:
+        """检测微信窗口是否最小化到任务栏或隐藏到托盘，需要时恢复显示。
+
+        - 任务栏最小化（``IsIconic``）：还原窗口并保留最大化状态；
+        - 隐藏到托盘（``not IsWindowVisible``）：点击任务栏托盘图标让微信
+          自己恢复（外部 ShowWindow 不会重建内部控件树）；
+        - 已正常显示：不做任何动作返回 True。
+
+        Returns:
+            bool: 处理完后主窗口是否可见且未最小化。
+        """
+        if not self.is_alive() and not self._reacquire_main_window():
+            return False
+        u = self._input._user32
+        if (bool(u.IsWindowVisible(self.main_hwnd))
+                and not bool(u.IsIconic(self.main_hwnd))):
+            return True
+        self.bring_to_front()          # 内部会先解除最小化/托盘隐藏
+        self._update_render_rect()
+        return (bool(u.IsWindowVisible(self.main_hwnd))
+                and not bool(u.IsIconic(self.main_hwnd)))
+
     def bring_to_front(self, keep_topmost: bool = False) -> bool:
         """将微信窗口置为前台，返回是否成功。
 
@@ -1024,6 +1177,12 @@ class WeChatGUI:
         """
         u = self._input._user32
         SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW = 0x2, 0x1, 0x40
+        # 最小化/隐藏到托盘时先让微信自己恢复（外部 ShowWindow 不重建控件树）。
+        # 这里是全类唯一的恢复汇聚点，restore_window 也走它。
+        if self.main_hwnd and u.IsWindow(self.main_hwnd) \
+                and (not u.IsWindowVisible(self.main_hwnd)
+                     or u.IsIconic(self.main_hwnd)):
+            self._unhide_main_window()
 
         # 清除前台锁（SPI_SETFOREGROUNDLOCKTIMEOUT = 0x2001）。
         # 实测：数值必须放在 pvParam（c_void_p），放在 uiParam 会返回 FALSE 且值不变。
