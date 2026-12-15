@@ -176,6 +176,21 @@ moments.Comment(first, "Thanks!", reply_to="张三")  # reply to a comment
 Runnable demo: `python -m wechatauto.demo_moments_interact [--like N | --unlike N | --comment N 文字]`
 (plain run lists the latest feeds without touching the UI).
 
+**Publish (UIA controls)** — text, images/videos, privacy (`公开`/`私密`/`谁可以看`/`不给谁看`,
+the latter two via `audience`) and 提醒谁看 (`remind`) are posted through the
+`mmui::SnsPublishPanel` UIA controls (images/videos go through the native 选择文件
+dialog; contacts are picked from the 朋友 tab — tags are not supported):
+
+```python
+moments.Publish("Hello Moments")                              # text only
+moments.Publish("Photo caption", media=[r"D:\a.jpg"])         # image / video
+moments.Publish("Private note", privacy="私密")                # self only
+moments.Publish("Only for X", privacy="谁可以看", audience="张三")
+moments.Publish("Ping X", remind="张三")                       # 提醒谁看
+```
+
+Runnable demo: `python -m wechatauto.demo_publish_moment "文字" [--media a.jpg b.mp4] [--privacy 公开|私密|谁可以看|不给谁看] [--audience NAME] [--remind NAME]`.
+
 > **⚠️ Comment/reply automation is experimental — testing only.** The
 > reply-to-a-comment feature (`ReplyComment`) locates the comment row on screen
 > via OCR (WeChat's comment area is self-drawn) and then drives the UI to
@@ -223,7 +238,7 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 | Message reading | via UI tree | via local DB (full history, faster) |
 | Sending | UIA clicks | UIA-first + OCR fallback |
 | Media | limited | image AES decrypt, SILK voice, files |
-| Moments | read + like/comment (UIA) | read + like/comment (UIA), full history via DB |
+| Moments | read + like/comment (UIA) | read + like/comment/publish (UIA), full history via DB |
 
 ## ⚠️ Known Limitations
 
@@ -232,7 +247,7 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 3. **Sending is a GUI operation** — fails cleanly when the window is locked/unresponsive (operations return a clear failure).
 4. **Videos** are downloadable only when the mp4 already exists on disk (`msg/video/`).
 5. **A group-chat image exists in up to three tiers** — `<md5>_t.dat` thumbnail, `<md5>.dat` the copy WeChat pushes by default, `<md5>_h.dat` the **real original**, which is only written after the image has been opened with 「查看原图 / 图片原始大小」 in WeChat. Ask before you retry: `MediaDownloader.image_status(user, local_id)` / `list_image_status(user)` report which tiers exist and why (`ok` / `mid_only` / `only_thumbnail` / `original_partial` / …), and `download_image(user, local_id, tier='original'|'best'|'mid'|'thumb')` picks a tier explicitly — `tier='original'` returns `None` instead of quietly handing back the compressed copy, and the tier is written into the filename (`_h` / none / `_thumb`). Not passing `tier` keeps the pre-1.2.4.2 behaviour verbatim. Measured over 4271 image messages in 211 sessions here: 2210 `mid_only`, 1428 `only_thumbnail`, 626 with a real original on disk — roughly **1 in 7**, so "cannot download the original" is usually WeChat's storage policy, not a decryption failure. `download_image_original()` still exists to trigger the fetch through the UI.
-6. **Moments likes/comments** go through the UI (server-side actions) and need the hot-activated `mmui` UIA tree plus an unlocked desktop; they fail cleanly when the tree is unavailable. **Moments posting stays dropped** (4.x self-drawn UI, unreliable).
+6. **Moments likes/comments/publishing** go through the UI (server-side actions) and need the hot-activated `mmui` UIA tree plus an unlocked desktop; they fail cleanly when the tree is unavailable. Publishing supports text and images/videos with privacy `公开`/`私密`/`谁可以看`/`不给谁看` (latter two via `audience`) and 提醒谁看 (`remind`); contact pickers select from the 朋友 tab (tags are not supported).
 7. **Quote-message sending (BETA)** goes through a coordinate + OCR + `SendInput` pipeline that depends on WeChat 4.1.x self-drawn layout; positioning may drift with window size / DPI / chat content — test flow on a throwaway account only.
 8. **Voice messages can be missing their audio locally** — WeChat only writes `voice_data` into `media_*.db` after a voice has been played/received on that machine, so `download_voice()` returns `None` for the rest, with no way to tell "not on disk" from "library broke". `MediaDownloader.list_voice_status()` / `voice_status()` now return the reason: `audio_not_downloaded` (play it once in WeChat) vs `audio_missing_from_media_db` (worth an issue). Measured over 958 voices in 20 sessions: 898 available, 54 flagged `download_status=0` and indeed absent, 6 with no media index entry — `download_status != 0` matched "audio on disk" with no exceptions.
 9. **"The UIA tree is blocked" is usually a readable cause now, not a mystery** — the `mmui` tree only exists after one byte inside `Weixin.dll` is flipped, and that byte resets every time WeChat restarts, updates or you re-login. The library hot-writes it, but when it cannot, it used to return an *empty* tree in silence. It now names the reason once per process (no visible window / window found but its modules unreadable — with 32-bit Python called out separately, since reading a 64-bit process's module list from 32-bit always fails — pywin32 missing), so the fix is obvious instead of guesswork.

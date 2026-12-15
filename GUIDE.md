@@ -761,6 +761,22 @@ moments.Comment(items[0], "谢谢！", reply_to="张三")   # 回复某人评论
 命令行示例：`python -m wechatauto.demo_moments_interact [--like N | --unlike N | --comment N 文字]`
 （直接运行则只列出最新动态，不操作界面）。
 
+**发表朋友圈（UIA 控件路线）**：支持纯文字与图片/视频，`privacy` 可选
+`公开` / `私密` / `谁可以看` / `不给谁看`（后两者传 `audience` 联系人显示名），
+`remind` 为「提醒谁看」联系人显示名。图片/视频走系统的「选择文件」对话框
+（`media` 传本地路径），正文写入 `mmui::SnsPublishPanel` 的输入框，最后点面板内的「发表」：
+
+```python
+moments.Publish("今天的想法")                                  # 纯文字
+moments.Publish("配图说明", media=[r"D:\a.jpg", r"D:\b.mp4"])  # 图片/视频
+moments.Publish("仅自己可见", privacy="私密")                   # 私密
+moments.Publish("指定可见", privacy="谁可以看", audience="程")   # 谁可以看（朋友）
+moments.Publish("提醒一下", remind="程")                        # 提醒谁看
+```
+
+演示：`python -m wechatauto.demo_publish_moment "文字" [--media a.jpg b.mp4] [--privacy 公开|私密|谁可以看|不给谁看] [--audience 名字] [--remind 名字]`
+（联系人按显示名选择，走选择窗口的“朋友”页；不支持按标签选择）。
+
 ---
 
 ## 8. 多账号 / Multi-account

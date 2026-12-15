@@ -1021,6 +1021,15 @@ def on_msg(msg, listener):
 | `download_image / _voice / _video / _file` | 各类媒体下载 |
 | `copy_files_to_clipboard(paths)` | CF_HDROP 写剪贴板（发送附件用） |
 
+### `WeChat.Moment`（UIA 控件路线）
+
+`moment = WeChat().Moment`；`moment.Publish(text='', media=None, privacy='公开',
+audience=None, remind=None)` 发表朋友圈（纯文字 / 图片或视频路径列表；`privacy`
+支持 `公开` / `私密` / `谁可以看` / `不给谁看`，后两者用 `audience` 传联系人显示名；
+`remind` 为「提醒谁看」联系人显示名；联系人走“朋友”页，不支持标签）。
+点赞/评论/发表示例见 `wechatauto/demo_moments_interact.py` 与
+`wechatauto/demo_publish_moment.py`。
+
 ### `MomentDB(db)`
 
 | 方法 | 说明 |
@@ -1059,8 +1068,11 @@ def on_msg(msg, listener):
    文件/图片/回复/艾特代码已完成但需桌面解锁后实测；
 4. **视频文件未落盘时不可下载**：视频 mp4 仅在本地存在（`msg/video`）时
    返回，否则返回 None；
-5. **发朋友圈功能已舍弃**：4.x 的发表为自绘界面操作，不可靠自动化；
-   本库仅保留朋友圈读取/点赞/评论能力。
+5. **发朋友圈支持纯文字与图片/视频**：通过热激活 `mmui` UIA 树驱动
+   `mmui::SnsPublishPanel`（文字写入面板输入框，图片/视频经系统「选择文件」
+   对话框提交），`privacy` 支持 `公开`/`私密`/`谁可以看`/`不给谁看`（后两者
+   配合 `audience` 传联系人显示名），`remind` 支持「提醒谁看」；联系人走选择
+   窗口的“朋友”页（不支持标签）；树不可用或锁屏时无法操作。
 6. **评论/回复功能仅供测试**：`回复某条评论`（`ReplyComment`）通过截图
    OCR 定位评论区评论行，再驱动界面点击/粘贴/发送；朋友圈评论区为自绘、
    布局多变，稳定性无法保证，仅建议在测试账号中验证流程，勿用于生产。
@@ -1318,6 +1330,21 @@ moments.Comment(items[0], "Thanks!", reply_to="张三")  # reply
 
 Runnable demo: `python -m wechatauto.demo_moments_interact [--like N | --unlike N | --comment N 文字]`
 
+**Publish** posts text, images/videos, privacy (`公开`/`私密`/`谁可以看`/`不给谁看`,
+latter two via `audience`) and 提醒谁看 (`remind`) through the `mmui::SnsPublishPanel`
+UIA controls (media files go through the native 选择文件 dialog; contacts are picked
+from the 朋友 tab — tags are not supported):
+
+```python
+moments.Publish("Hello Moments")                              # text only
+moments.Publish("Photo caption", media=[r"D:\a.jpg"])         # image / video
+moments.Publish("Private note", privacy="私密")                # self only
+moments.Publish("Only for X", privacy="谁可以看", audience="张三")
+moments.Publish("Ping X", remind="张三")                       # 提醒谁看
+```
+
+Runnable demo: `python -m wechatauto.demo_publish_moment "文字" [--media a.jpg b.mp4] [--privacy 公开|私密|谁可以看|不给谁看] [--audience NAME] [--remind NAME]`
+
 > **⚠️ Comment/reply automation is experimental — testing only.** The
 > reply-to-a-comment feature (`ReplyComment`) locates the comment row on screen
 > via OCR (WeChat's comment area is self-drawn) and then drives the UI to
@@ -1351,7 +1378,7 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 | Message reading | via UI tree | via local DB (full history, faster) |
 | Sending | UIA clicks | UIA-first + OCR fallback |
 | Media | limited | image AES decrypt, SILK voice, files |
-| Moments | read | read (posting dropped: self-drawn UI) |
+| Moments | read | read + like/comment/publish (UIA) |
 
 ## ⚠️ Known Limitations
 
@@ -1360,7 +1387,7 @@ Three real technical routes: **read** = decrypt local SQLite/SQLCipher files (`R
 3. **Sending is a GUI operation** — fails cleanly when the window is locked/unresponsive (operations return a clear failure).
 4. **Videos** are downloadable only when the mp4 already exists on disk (`msg/video/`).
 5. **A group-chat image exists in up to three tiers** — `<md5>_t.dat` thumbnail, `<md5>.dat` the copy WeChat pushes by default, `<md5>_h.dat` the **real original**, which is only written after the image has been opened with 「查看原图 / 图片原始大小」 in WeChat. Ask before you retry: `MediaDownloader.image_status(user, local_id)` / `list_image_status(user)` report which tiers exist and why (`ok` / `mid_only` / `only_thumbnail` / `original_partial` / …), and `download_image(user, local_id, tier='original'|'best'|'mid'|'thumb')` picks a tier explicitly — `tier='original'` returns `None` instead of quietly handing back the compressed copy, and the tier is written into the filename (`_h` / none / `_thumb`). Not passing `tier` keeps the pre-1.2.4.2 behaviour verbatim. Measured over 4271 image messages in 211 sessions here: 2210 `mid_only`, 1428 `only_thumbnail`, 626 with a real original on disk — roughly **1 in 7**, so "cannot download the original" is usually WeChat's storage policy, not a decryption failure. `download_image_original()` still exists to trigger the fetch through the UI.
-6. **Moments posting is dropped** (4.x self-drawn UI, unreliable); reading/likes/comments are supported.
+6. **Moments likes/comments/publishing** go through the UI (server-side actions) and need the hot-activated `mmui` UIA tree plus an unlocked desktop. Publishing supports text/images/videos, privacy `公开`/`私密`/`谁可以看`/`不给谁看` (latter two via `audience`) and 提醒谁看 (`remind`); contact pickers use the 朋友 tab (tags are not supported).
 7. **Quote-message sending (BETA)** goes through a coordinate + OCR + `SendInput` pipeline that depends on WeChat 4.1.x self-drawn layout; positioning may drift with window size / DPI / chat content — test flow on a throwaway account only.
 8. **Voice messages can be missing their audio locally** — WeChat only writes `voice_data` into `media_*.db` after a voice has been played/received on that machine, so `download_voice()` returns `None` for the rest, with no way to tell "not on disk" from "library broke". `MediaDownloader.list_voice_status()` / `voice_status()` now return the reason: `audio_not_downloaded` (play it once in WeChat) vs `audio_missing_from_media_db` (worth an issue). Measured over 958 voices in 20 sessions: 898 available, 54 flagged `download_status=0` and indeed absent, 6 with no media index entry — `download_status != 0` matched "audio on disk" with no exceptions.
 9. **"The UIA tree is blocked" is usually a readable cause now, not a mystery** — the `mmui` tree only exists after one byte inside `Weixin.dll` is flipped, and that byte resets every time WeChat restarts, updates or you re-login. The library hot-writes it, but when it cannot, it used to return an *empty* tree in silence. It now names the reason once per process (no visible window / window found but its modules unreadable — with 32-bit Python called out separately, since reading a 64-bit process's module list from 32-bit always fails — pywin32 missing), so the fix is obvious instead of guesswork.

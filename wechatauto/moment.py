@@ -4,15 +4,18 @@
 
 - :class:`Moment`（UIA 控件路线）：通过热激活 Qt accessibility gate
   （``WeChatUIA``）获得 ``mmui`` UIA 树后，可在界面上点击导航栏“朋友圈”
-  进入朋友圈，并按 UIA 控件完成**点赞（Like）与评论（Comment）**。需要
-  微信主窗口已登录；UIA 树不可用时相关接口返回失败/None。
+  进入朋友圈，并按 UIA 控件完成**点赞（Like）、评论（Comment）与发朋友圈
+  （Publish）**。需要微信主窗口已登录；UIA 树不可用时相关接口返回失败/None。
 - :class:`MomentDB`（数据库路线，4.x 推荐）：直接读取微信本地
   ``sns.db`` 的 ``SnsTimeLine`` 表，内容为 ``SnsDataItem`` XML，
   可稳定获取全部朋友圈（含正文、图片/视频 md5、点赞、评论、定位）。
-  该路线用于**只读**读取；点赞/评论属于服务端行为，仅能通过 UIA 控件完成。
+  该路线用于**只读**读取；点赞/评论/发表属于服务端行为，仅能通过 UIA 控件完成。
 
-注：**发朋友圈（PublishMoments）功能已舍弃**——4.x 的发表为自绘
-界面操作，无法可靠自动化；本模块仅保留朋友圈读取/点赞/评论能力。
+注：**发朋友圈（Publish）** 走 ``mmui::SnsPublishPanel`` UIA 控件，支持
+纯文字与图片/视频（文件通过系统“选择文件”对话框提交）。``privacy``
+支持 ``公开`` / ``私密`` / ``谁可以看`` / ``不给谁看``（后两者配合
+``audience`` 选联系人显示名），``remind`` 支持「提醒谁看」；联系人选择
+走选择窗口的“朋友”页，不支持按标签选择。
 """
 
 from __future__ import annotations
@@ -2746,6 +2749,771 @@ class Moment:
                 return False
             time.sleep(0.22)
         return False
+
+    # ------------------------------------------------------------------
+    # 发朋友圈（mmui::SnsPublishPanel，UIA 控件路线）
+    # ------------------------------------------------------------------
+
+    def _main_hwnd(self) -> Optional[int]:
+        try:
+            return getattr(self._wx._gui, 'main_hwnd', None)
+        except Exception:
+            return None
+
+    def _wake_mmui(self, timeout: float = 4.0):
+        """热激活 Qt accessibility gate 并返回（重新锚定的）主窗口根控件。
+
+        微信在进入朋友圈页 / 打开发表面板后会把 gate byte 清回 0，根控件
+        退化成 Qt 空壳；每次操作前都重新锚定并自愈。
+        """
+        try:
+            import uiautomation as _uia
+        except Exception:
+            return None
+        hwnd = self._main_hwnd()
+        if not hwnd:
+            return None
+        try:
+            root = _uia.ControlFromHandle(hwnd)
+        except Exception:
+            root = None
+        if root is None or not (getattr(root, 'ClassName', '') or '').startswith('mmui::'):
+            try:
+                from wechatauto.uia_driver import WeChatUIA
+                WeChatUIA(hwnd=hwnd).ensure_materialized(timeout=timeout)
+            except Exception as e:
+                wxlog.debug(f'唤醒 mmui 树失败：{e}')
+            try:
+                root = _uia.ControlFromHandle(hwnd) or root
+            except Exception:
+                pass
+        return root
+
+    def _weixin_windows(self, title: Optional[str] = None,
+                        class_name: Optional[str] = None) -> List[int]:
+        """枚举与微信主窗口同进程的可见顶层窗口句柄。"""
+        import win32gui
+        import win32process
+        hwnd = self._main_hwnd()
+        if not hwnd:
+            return []
+        try:
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+        except Exception:
+            return []
+        found: List[int] = []
+
+        def _cb(h, _extra):
+            try:
+                if not win32gui.IsWindowVisible(h):
+                    return
+                _, wpid = win32process.GetWindowThreadProcessId(h)
+                if wpid != pid:
+                    return
+                if class_name and win32gui.GetClassName(h) != class_name:
+                    return
+                if title is not None and win32gui.GetWindowText(h) != title:
+                    return
+                found.append(h)
+            except Exception:
+                pass
+
+        try:
+            win32gui.EnumWindows(_cb, None)
+        except Exception:
+            pass
+        return found
+
+    @staticmethod
+    def _wait_until(pred, timeout: float = 5.0, interval: float = 0.2):
+        deadline = time.time() + timeout
+        while True:
+            try:
+                got = pred()
+            except Exception:
+                got = None
+            if got:
+                return got
+            if time.time() >= deadline:
+                return None
+            time.sleep(interval)
+
+    @staticmethod
+    def _publish_find(root, predicate, max_nodes: int = 8000, max_depth: int = 20):
+        """在控件子树里深度优先查找第一个满足 ``predicate`` 的控件。"""
+        counter = [0]
+
+        def _walk(node, depth):
+            counter[0] += 1
+            if counter[0] > max_nodes or depth > max_depth:
+                return None
+            try:
+                if (node.ClassName or '') == 'mmui::XGridView':
+                    return None  # 已选提醒头像网格：GetChildren 会卡死 UIA 调用
+            except Exception:
+                pass
+            try:
+                if predicate(node):
+                    return node
+            except Exception:
+                pass
+            try:
+                kids = node.GetChildren()
+            except Exception:
+                kids = []
+            for ch in kids:
+                hit = _walk(ch, depth + 1)
+                if hit is not None:
+                    return hit
+            return None
+
+        return _walk(root, 0)
+
+    @classmethod
+    def _publish_find_all(cls, root, predicate, max_nodes: int = 8000,
+                          max_depth: int = 20) -> List[object]:
+        """在控件子树里收集所有满足 ``predicate`` 的控件。"""
+        out: List[object] = []
+        counter = [0]
+
+        def _walk(node, depth):
+            counter[0] += 1
+            if counter[0] > max_nodes or depth > max_depth:
+                return
+            try:
+                if (node.ClassName or '') == 'mmui::XGridView':
+                    return  # 已选提醒头像网格：GetChildren 会卡死 UIA 调用
+            except Exception:
+                pass
+            try:
+                if predicate(node):
+                    out.append(node)
+            except Exception:
+                pass
+            try:
+                kids = node.GetChildren()
+            except Exception:
+                kids = []
+            for ch in kids:
+                _walk(ch, depth + 1)
+
+        _walk(root, 0)
+        return out
+
+    @staticmethod
+    def _click_control(ctrl) -> bool:
+        """优先 UIA Click，失败退化为按控件矩形中心坐标点击。"""
+        try:
+            ctrl.Click()
+            return True
+        except Exception:
+            pass
+        try:
+            import pyautogui
+            r = ctrl.BoundingRectangle
+            if r.right > r.left and r.bottom > r.top:
+                pyautogui.FAILSAFE = False
+                pyautogui.click((r.left + r.right) // 2, (r.top + r.bottom) // 2)
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _publish_panel(self, timeout: float = 6.0):
+        """等待并定位朋友圈发表面板（``mmui::SnsPublishPanel``）。"""
+        def _probe():
+            root = self._wake_mmui(timeout=2.0)
+            if root is not None:
+                panel = self._bfs_control(root, 'SnsPublishPanel',
+                                          max_nodes=8000, max_depth=14)
+                if panel is not None:
+                    return panel
+            for h in self._weixin_windows(title='朋友圈'):
+                try:
+                    from uiautomation import ControlFromHandle
+                    c = ControlFromHandle(h)
+                    if 'SnsPublishPanel' in (getattr(c, 'ClassName', '') or ''):
+                        return c
+                    hit = self._bfs_control(c, 'SnsPublishPanel',
+                                            max_nodes=3000, max_depth=10)
+                    if hit is not None:
+                        return hit
+                except Exception:
+                    continue
+            return None
+
+        return self._wait_until(_probe, timeout=timeout)
+
+    def _fill_file_dialog(self, path: str) -> bool:
+        """在系统「选择文件」对话框里填入 ``path`` 并点击「打开」。"""
+        from uiautomation import ControlFromHandle
+
+        def _find_dialog():
+            wins = self._weixin_windows(title='选择文件', class_name='#32770')
+            if wins:
+                return wins[0]
+            # 标题可能随系统语言变化：按「#32770 + 文件名输入框」识别
+            for h in self._weixin_windows(class_name='#32770'):
+                try:
+                    c = ControlFromHandle(h)
+                    if self._publish_find(
+                            c,
+                            lambda n: getattr(n, 'ControlTypeName', '') == 'EditControl'
+                            and ((getattr(n, 'AutomationId', '') == '1148')
+                                 or (n.Name or '').startswith('文件名')),
+                            max_depth=14) is not None:
+                        return h
+                except Exception:
+                    continue
+            return None
+
+        dlg_h = self._wait_until(_find_dialog, timeout=5.0)
+        if not dlg_h:
+            wxlog.debug('未找到「选择文件」对话框')
+            return False
+        try:
+            dlg = ControlFromHandle(dlg_h)
+        except Exception as e:
+            wxlog.debug(f'获取「选择文件」对话框失败：{e}')
+            return False
+        ed = self._publish_find(
+            dlg,
+            lambda n: getattr(n, 'ControlTypeName', '') == 'EditControl'
+            and ((getattr(n, 'AutomationId', '') == '1148')
+                 or (n.Name or '').startswith('文件名')),
+            max_depth=14,
+        )
+        if ed is None:
+            wxlog.debug('「选择文件」对话框里找不到文件名输入框')
+            return False
+        try:
+            ed.GetValuePattern().SetValue(path)
+        except Exception:
+            try:
+                ed.Click()
+                uia.SendKeys('{Ctrl}a')
+                SetClipboardText(path)
+                uia.SendKeys('{Ctrl}v')
+            except Exception as e:
+                wxlog.debug(f'写入文件路径失败：{e}')
+                return False
+        time.sleep(0.2)
+        btn = self._publish_find(
+            dlg,
+            lambda n: 'Button' in (getattr(n, 'ControlTypeName', '') or '')
+            and (n.Name or '').startswith('打开')
+            and ((getattr(n, 'AutomationId', '') == '1')
+                 or (n.Name or '').startswith('打开(')),
+            max_depth=14,
+        )
+        if btn is None:
+            wxlog.debug('「选择文件」对话框里找不到「打开」按钮')
+            return False
+        try:
+            btn.GetInvokePattern().Invoke()
+        except Exception:
+            if not self._click_control(btn):
+                wxlog.debug('点击「选择文件」对话框的「打开」失败')
+                return False
+
+        def _dialog_gone():
+            import win32gui
+            try:
+                return not (win32gui.IsWindow(dlg_h)
+                            and win32gui.IsWindowVisible(dlg_h))
+            except Exception:
+                return True
+
+        if not self._wait_until(_dialog_gone, timeout=5.0):
+            wxlog.debug('「选择文件」对话框未关闭（文件路径可能无效）')
+            return False
+        return True
+
+    def _find_privacy_layer(self, panel=None):
+        """定位「谁可以看」弹层窗口（``mmui::XLayerWindow``）。"""
+        from uiautomation import ControlFromHandle
+        main_h = self._main_hwnd()
+        panel_h = 0
+        if panel is not None:
+            try:
+                panel_h = int(getattr(panel, 'NativeWindowHandle', 0) or 0)
+            except Exception:
+                panel_h = 0
+        for h in self._weixin_windows():
+            if h in (main_h, panel_h):
+                continue
+            try:
+                c = ControlFromHandle(h)
+                if (getattr(c, 'ClassName', '') or '') == 'mmui::XLayerWindow':
+                    return c
+                hit = self._publish_find(
+                    c,
+                    lambda n: getattr(n, 'ClassName', '') == 'mmui::PublishPrivacySelection',
+                    max_nodes=1000, max_depth=12,
+                )
+                if hit is not None:
+                    return c
+            except Exception:
+                continue
+        return None
+
+    def _discard_publish_panel(self) -> None:
+        """关闭未发布的发表面板（弹「将此次编辑保留?」时选「不保留」）。"""
+        try:
+            from uiautomation import ControlFromHandle
+            panel = self._publish_panel(timeout=2.0)
+            if panel is not None:
+                cancel = self._publish_find(
+                    panel,
+                    lambda n: getattr(n, 'ClassName', '') == 'mmui::XOutlineButton'
+                    and (n.Name or '').strip() == '取消',
+                    max_nodes=3000, max_depth=20,
+                )
+                if cancel is not None:
+                    self._click_control(cancel)
+            time.sleep(0.4)
+
+            def _find_discard():
+                for h in self._weixin_windows():
+                    try:
+                        c = ControlFromHandle(h)
+                        btn = self._publish_find(
+                            c,
+                            lambda n: getattr(n, 'ClassName', '') == 'mmui::XOutlineButton'
+                            and (n.Name or '').strip() == '不保留',
+                            max_nodes=3000, max_depth=14,
+                        )
+                        if btn is not None:
+                            return btn
+                    except Exception:
+                        continue
+                return None
+
+            discard = self._wait_until(_find_discard, timeout=1.2)
+            if discard is not None:
+                self._click_control(discard)
+                time.sleep(0.3)
+        except Exception as e:
+            wxlog.debug(f'关闭发表面板失败：{e}')
+
+    @staticmethod
+    def _as_name_list(value) -> List[str]:
+        if not value:
+            return []
+        if isinstance(value, str):
+            return [value.strip()] if value.strip() else []
+        return [str(v).strip() for v in value if str(v).strip()]
+
+    def _publish_picker_window(self):
+        """等待并定位联系人选择窗口（``mmui::SessionPickerWindow``）。"""
+        from uiautomation import ControlFromHandle
+
+        def _probe():
+            for h in self._weixin_windows():
+                try:
+                    c = ControlFromHandle(h)
+                    if (getattr(c, 'ClassName', '') or '') == 'mmui::SessionPickerWindow':
+                        return c
+                except Exception:
+                    continue
+            return None
+
+        return self._wait_until(_probe, timeout=4.0)
+
+    def _picker_select_contacts(self, picker, names: List[str],
+                                with_friend_tab: bool = False) -> bool:
+        """在联系人选择窗口里按显示名搜索并勾选联系人，最后点「完成」。"""
+        if with_friend_tab:
+            tab = self._publish_find(
+                picker,
+                lambda n: getattr(n, 'ClassName', '') == 'mmui::XButton'
+                and (n.Name or '').strip() == '朋友',
+                max_depth=14,
+            )
+            if tab is not None:
+                self._click_control(tab)
+                time.sleep(0.5)
+        for name in names:
+            ed = self._publish_find(
+                picker,
+                lambda n: getattr(n, 'ControlTypeName', '') == 'EditControl'
+                and '搜索' in (n.Name or ''),
+                max_depth=16,
+            )
+            if ed is None:
+                wxlog.debug('联系人选择窗口里找不到搜索框')
+                return False
+            try:
+                ed.GetValuePattern().SetValue(name)
+            except Exception:
+                try:
+                    self._click_control(ed)
+                    uia.SendKeys('{Ctrl}a')
+                    SetClipboardText(name)
+                    uia.SendKeys('{Ctrl}v')
+                except Exception as e:
+                    wxlog.debug(f'搜索联系人 {name} 失败：{e}')
+                    return False
+            time.sleep(0.3)
+
+            def _find_row(target=name):
+                rows = self._publish_find_all(
+                    picker,
+                    lambda n: (getattr(n, 'ClassName', '') or '') in (
+                        'mmui::SearchContactCellView',
+                        'mmui::SPSelectionContactRow',
+                        'mmui::SPSelectionBaseRow',
+                    ) and (n.Name or '').strip() == target,
+                    max_nodes=3000, max_depth=16,
+                )
+                return rows[0] if rows else None
+
+            row = self._wait_until(_find_row, timeout=3.0)
+            if row is None:
+                wxlog.debug(f'联系人选择窗口里找不到联系人：{name}')
+                return False
+            if not self._click_control(row):
+                wxlog.debug(f'勾选联系人失败：{name}')
+                return False
+            time.sleep(0.4)
+        confirm = self._publish_find(
+            picker,
+            lambda n: getattr(n, 'AutomationId', '') == 'confirm_btn',
+            max_depth=18,
+        )
+        if confirm is None:
+            wxlog.debug('联系人选择窗口里找不到「完成」按钮')
+            return False
+        if not self._click_control(confirm):
+            wxlog.debug('点击联系人选择窗口「完成」失败')
+            return False
+        picker_h = 0
+        try:
+            picker_h = int(getattr(picker, 'NativeWindowHandle', 0) or 0)
+        except Exception:
+            picker_h = 0
+
+        def _picker_closed():
+            if picker_h:
+                import win32gui
+                try:
+                    return not (win32gui.IsWindow(picker_h)
+                                and win32gui.IsWindowVisible(picker_h))
+                except Exception:
+                    return True
+            return True
+
+        if not self._wait_until(_picker_closed, timeout=3.0):
+            wxlog.debug('联系人选择窗口未关闭')
+            return False
+        return True
+
+    def Publish(self, text: str = '',
+                media: Optional[Union[str, Iterable[str]]] = None,
+                privacy: str = '公开',
+                audience: Optional[Union[str, Iterable[str]]] = None,
+                remind: Optional[Union[str, Iterable[str]]] = None) -> WxResponse:
+        """发表一条朋友圈（纯文字 / 图片 / 视频）。
+
+        流程：进入朋友圈页 → 点击工具栏「发表」：
+        - 有媒体：左键「发表」直接弹系统「选择文件」，选中首个文件后进入
+          ``mmui::SnsPublishPanel``，其余文件逐个点面板里的「添加图片」添加；
+        - 纯文字：右键「发表」→ 菜单「发表文字」进入空面板。
+        然后在面板内写入正文、按需设置「提醒谁看」/「谁可以看」，最后点「发表」。
+
+        Args:
+            text: 朋友圈正文（与 ``media`` 至少提供一个）。
+            media: 图片/视频文件路径（单个路径或路径列表）。
+            privacy: ``'公开'``（默认）、``'私密'``、``'谁可以看'`` 或 ``'不给谁看'``。
+            audience: 当 ``privacy`` 为 ``'谁可以看'`` / ``'不给谁看'`` 时必填，
+                联系人显示名（单个或列表；走选择窗口的「朋友」页，不支持标签）。
+            remind: 可选，「提醒谁看」的联系人显示名（单个或列表）。
+
+        Returns:
+            WxResponse；点击「发表」后面板消失视为发表成功。
+        """
+        text = text or ''
+        privacy = privacy or '公开'
+        if isinstance(media, str):
+            media_paths = [media]
+        else:
+            media_paths = [str(p) for p in (media or []) if str(p).strip()]
+        if not text.strip() and not media_paths:
+            return WxResponse.failure('发表内容不能为空（text 与 media 至少提供一个）')
+        if privacy not in ('公开', '私密', '谁可以看', '不给谁看'):
+            return WxResponse.failure(
+                "privacy 仅支持 '公开' / '私密' / '谁可以看' / '不给谁看'")
+        audience_names = self._as_name_list(audience)
+        remind_names = self._as_name_list(remind)
+        if privacy in ('谁可以看', '不给谁看') and not audience_names:
+            return WxResponse.failure(
+                f'privacy={privacy} 需要提供 audience（联系人显示名）')
+        if privacy in ('公开', '私密') and audience_names:
+            return WxResponse.failure(f'privacy={privacy} 时不需要 audience')
+        for p in media_paths:
+            if not os.path.isfile(p):
+                return WxResponse.failure(f'媒体文件不存在：{p}')
+        if not self._main_hwnd():
+            return WxResponse.failure('微信主窗口不可用')
+
+        # 1) 切换到朋友圈页
+        try:
+            ok = self._wx.SwitchToMoments()
+        except Exception as e:
+            wxlog.debug(f'切换到朋友圈页面失败：{e}')
+            ok = False
+        if not ok:
+            self._wake_mmui(timeout=6.0)
+            try:
+                ok = self._wx.SwitchToMoments()
+            except Exception:
+                ok = False
+        if not ok:
+            return WxResponse.failure('无法切换到朋友圈页面')
+        root = self._wake_mmui(timeout=6.0)
+        if root is None or not (getattr(root, 'ClassName', '') or '').startswith('mmui::'):
+            return WxResponse.failure('UIA 树不可用，无法进入朋友圈')
+
+        # 2) 打开「发表」面板
+        btn = self._publish_find(
+            root,
+            lambda n: getattr(n, 'ClassName', '') == 'mmui::XTabBarItem'
+            and (n.Name or '').strip() == '发表',
+            max_depth=24,
+        )
+        if btn is None:
+            return WxResponse.failure('未找到朋友圈「发表」按钮（可能未进入朋友圈页面）')
+        panel = None
+        if media_paths:
+            if not self._click_control(btn):
+                return WxResponse.failure('点击「发表」按钮失败')
+            if not self._fill_file_dialog(os.path.abspath(media_paths[0])):
+                return WxResponse.failure('选择媒体文件失败')
+            panel = self._publish_panel()
+        else:
+            # 纯文字入口只有右键菜单「发表文字」
+            try:
+                import pyautogui
+                self._ensure_window_foreground()
+                r = btn.BoundingRectangle
+                cx = int((r.left + r.right) / 2)
+                cy = int((r.top + r.bottom) / 2)
+                pyautogui.FAILSAFE = False
+                pyautogui.rightClick(cx, cy)
+            except Exception as e:
+                return WxResponse.failure(f'右键「发表」按钮失败：{e}')
+
+            def _find_text_entry():
+                fresh = self._wake_mmui(timeout=2.0)
+                if fresh is None:
+                    return None
+                return self._publish_find(
+                    fresh,
+                    lambda n: getattr(n, 'ClassName', '') == 'mmui::XMenuView'
+                    and (n.Name or '').strip() == '发表文字',
+                    max_depth=16,
+                )
+
+            item = self._wait_until(_find_text_entry, timeout=3.0)
+            if item is None:
+                return WxResponse.failure('未找到「发表文字」菜单项')
+            if not self._click_control(item):
+                return WxResponse.failure('点击「发表文字」失败')
+            panel = self._publish_panel()
+        if panel is None:
+            return WxResponse.failure('未能打开朋友圈发表面板')
+
+        panel_hwnd = 0
+        try:
+            panel_hwnd = int(getattr(panel, 'NativeWindowHandle', 0) or 0)
+        except Exception:
+            panel_hwnd = 0
+
+        def _fail(msg: str) -> WxResponse:
+            self._discard_publish_panel()
+            return WxResponse.failure(msg)
+
+        # 3) 追加剩余媒体
+        for idx, path in enumerate(media_paths[1:], start=2):
+            add = self._publish_find(
+                panel,
+                lambda n: getattr(n, 'ClassName', '') == 'mmui::PublishImageAddGridCell',
+                max_depth=20,
+            )
+            if add is None:
+                return _fail('发表面板里找不到「添加图片」按钮')
+            if not self._click_control(add):
+                return _fail('点击「添加图片」失败')
+            if not self._fill_file_dialog(os.path.abspath(path)):
+                return _fail(f'选择媒体文件失败：{path}')
+
+            def _grid_ready(expected=idx):
+                p = self._publish_panel(timeout=1.5)
+                if p is None:
+                    return None
+                cells = self._publish_find_all(
+                    p,
+                    lambda n: getattr(n, 'ClassName', '') == 'mmui::PublishImageGridCell',
+                    max_depth=20,
+                )
+                return p if len(cells) >= expected else None
+
+            panel = self._wait_until(_grid_ready, timeout=6.0)
+            if panel is None:
+                return _fail(f'添加媒体文件失败：{path}')
+
+        # 4) 写入正文
+        if text:
+            edit = self._publish_find(
+                panel,
+                lambda n: getattr(n, 'ClassName', '') == 'mmui::XValidatorTextEdit',
+                max_depth=20,
+            )
+            if edit is None:
+                return _fail('发表面板里找不到文本输入框')
+            ok = False
+            try:
+                edit.GetValuePattern().SetValue(text)
+                ok = (edit.GetValuePattern().Value or '') == text
+            except Exception:
+                ok = False
+            if not ok:
+                try:
+                    self._click_control(edit)
+                    uia.SendKeys('{Ctrl}a')
+                    SetClipboardText(text)
+                    uia.SendKeys('{Ctrl}v')
+                    time.sleep(0.3)
+                except Exception as e:
+                    return _fail(f'输入朋友圈文字失败：{e}')
+
+        # 5) 提醒谁看
+        if remind_names:
+            rem = self._publish_find(
+                panel,
+                lambda n: getattr(n, 'ClassName', '') == 'mmui::PublishComponent'
+                and (n.Name or '').strip() == '提醒谁看',
+                max_depth=20,
+            )
+            if rem is None:
+                return _fail('发表面板里找不到「提醒谁看」设置')
+            if not self._click_control(rem):
+                return _fail('点击「提醒谁看」失败')
+            picker = self._publish_picker_window()
+            if picker is None:
+                return _fail('未弹出「提醒谁看」联系人选择窗口')
+            if not self._picker_select_contacts(picker, remind_names):
+                return _fail('选择「提醒谁看」联系人失败：' + '、'.join(remind_names))
+            panel = self._publish_panel(timeout=2.0) or panel
+
+        # 6) 设置「谁可以看」
+        if privacy != '公开':
+            priv = self._publish_find(
+                panel,
+                lambda n: getattr(n, 'ClassName', '') == 'mmui::PublishPrivacyView',
+                max_depth=20,
+            )
+            if priv is None:
+                return _fail('发表面板里找不到「谁可以看」设置')
+            if not self._click_control(priv):
+                return _fail('点击「谁可以看」失败')
+            layer = self._wait_until(lambda: self._find_privacy_layer(panel), timeout=3.0)
+            if layer is None:
+                return _fail('未弹出「谁可以看」选择窗口')
+            layer_h = 0
+            try:
+                layer_h = int(getattr(layer, 'NativeWindowHandle', 0) or 0)
+            except Exception:
+                layer_h = 0
+            radio = self._publish_find(
+                layer,
+                lambda n: getattr(n, 'ClassName', '') == 'mmui::PublishPrivacySelection'
+                and (n.Name or '').strip() == privacy,
+                max_depth=12,
+            )
+            if radio is None:
+                return _fail(f'「谁可以看」里找不到选项：{privacy}')
+            if not self._click_control(radio):
+                return _fail(f'选择「{privacy}」失败')
+            time.sleep(0.2)
+            if privacy in ('谁可以看', '不给谁看'):
+                picker = self._publish_picker_window()
+                if picker is None:
+                    return _fail(f'「{privacy}」未弹出联系人选择窗口')
+                if not self._picker_select_contacts(
+                        picker, audience_names, with_friend_tab=True):
+                    return _fail(f'选择「{privacy}」联系人失败：'
+                                 + '、'.join(audience_names))
+                time.sleep(0.3)
+                if layer_h:
+                    try:
+                        from uiautomation import ControlFromHandle
+                        layer = ControlFromHandle(layer_h) or layer
+                    except Exception:
+                        pass
+            confirm = self._publish_find(
+                layer,
+                lambda n: getattr(n, 'ClassName', '') == 'mmui::XOutlineButton'
+                and (n.Name or '').strip() == '确定',
+                max_depth=12,
+            )
+            if confirm is None:
+                return _fail('「谁可以看」窗口里找不到「确定」按钮')
+            if not self._click_control(confirm):
+                return _fail('点击「确定」失败')
+
+            def _privacy_applied():
+                p = self._publish_panel(timeout=1.0)
+                if p is None:
+                    return None
+                pv = self._publish_find(
+                    p,
+                    lambda n: getattr(n, 'ClassName', '') == 'mmui::PublishPrivacyView',
+                    max_depth=20,
+                )
+                if pv is None:
+                    return None
+                texts = [t.Name or '' for t in self._publish_find_all(
+                    pv, lambda n: getattr(n, 'ControlTypeName', '') == 'TextControl')]
+                if privacy in ('公开', '私密'):
+                    return p if privacy in texts else None
+                joined = ' '.join(texts)
+                return p if audience_names[0] in joined else None
+
+            panel = self._wait_until(_privacy_applied, timeout=3.0)
+            if panel is None:
+                return _fail(f'「谁可以看」未切换到 {privacy}')
+
+        # 7) 点击「发表」
+        pub_btn = self._publish_find(
+            panel,
+            lambda n: getattr(n, 'ClassName', '') == 'mmui::XOutlineButton'
+            and (n.Name or '').strip() == '发表',
+            max_depth=20,
+        )
+        if pub_btn is None:
+            return _fail('发表面板里找不到「发表」按钮')
+        rhythm.gate('publish')
+        if not self._click_control(pub_btn):
+            return _fail('点击「发表」失败')
+
+        def _panel_closed():
+            import win32gui
+            if panel_hwnd:
+                try:
+                    if win32gui.IsWindow(panel_hwnd) and win32gui.IsWindowVisible(panel_hwnd):
+                        return False
+                    return True
+                except Exception:
+                    pass
+            return not self._weixin_windows(title='朋友圈')
+
+        if not self._wait_until(_panel_closed, timeout=8.0):
+            return WxResponse.failure('点击「发表」后面板未关闭，发表可能未成功')
+        return WxResponse.success('朋友圈发表成功')
+
+    # 兼容旧文档命名
+    PublishMoments = Publish
 
     @staticmethod
     def _match_comment_line(lines, reply_to: str,

@@ -1021,6 +1021,15 @@ def on_msg(msg, listener):
 | `download_image / _voice / _video / _file` | 各类媒体下载 |
 | `copy_files_to_clipboard(paths)` | CF_HDROP 写剪贴板（发送附件用） |
 
+### `WeChat.Moment`（UIA 控件路线）
+
+`moment = WeChat().Moment`；`moment.Publish(text='', media=None, privacy='公开',
+audience=None, remind=None)` 发表朋友圈（纯文字 / 图片或视频路径列表；`privacy`
+支持 `公开` / `私密` / `谁可以看` / `不给谁看`，后两者用 `audience` 传联系人显示名；
+`remind` 为「提醒谁看」联系人显示名；联系人走“朋友”页，不支持标签）。
+点赞/评论/发表示例见 `wechatauto/demo_moments_interact.py` 与
+`wechatauto/demo_publish_moment.py`。
+
 ### `MomentDB(db)`
 
 | 方法 | 说明 |
@@ -1059,8 +1068,11 @@ def on_msg(msg, listener):
    文件/图片/回复/艾特代码已完成但需桌面解锁后实测；
 4. **视频文件未落盘时不可下载**：视频 mp4 仅在本地存在（`msg/video`）时
    返回，否则返回 None；
-5. **发朋友圈功能已舍弃**：4.x 的发表为自绘界面操作，不可靠自动化；
-   本库仅保留朋友圈读取/点赞/评论能力。
+5. **发朋友圈支持纯文字与图片/视频**：通过热激活 `mmui` UIA 树驱动
+   `mmui::SnsPublishPanel`（文字写入面板输入框，图片/视频经系统「选择文件」
+   对话框提交），`privacy` 支持 `公开`/`私密`/`谁可以看`/`不给谁看`（后两者
+   配合 `audience` 传联系人显示名），`remind` 支持「提醒谁看」；联系人走选择
+   窗口的“朋友”页（不支持标签）；树不可用或锁屏时无法操作。
 6. **评论/回复功能仅供测试**：`回复某条评论`（`ReplyComment`）通过截图
    OCR 定位评论区评论行，再驱动界面点击/粘贴/发送；朋友圈评论区为自绘、
    布局多变，稳定性无法保证，仅建议在测试账号中验证流程，勿用于生产。

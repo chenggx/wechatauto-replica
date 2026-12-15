@@ -1399,6 +1399,15 @@ class WeChat(Chat, Listener):
                 # 页面切换会重排控件树：每次探测都重新锚定根节点，
                 # 复用导航前的旧引用会撞 COMError 被 _find_descendant 吞掉而假报「没有时间线」。
                 fresh = _uia.ControlFromHandle(hwnd) or root
+                # 切到朋友圈页时 Qt 会把 accessibility gate 清回 0，根控件退化成
+                # Qt 空壳；重新热激活并重新锚定，否则永远探测不到时间线。
+                if not (getattr(fresh, 'ClassName', '') or '').startswith('mmui::'):
+                    try:
+                        from wechatauto.uia_driver import WeChatUIA
+                        if WeChatUIA(hwnd=hwnd).ensure_materialized(timeout=3.0):
+                            fresh = _uia.ControlFromHandle(hwnd) or fresh
+                    except Exception as exc:
+                        wxlog.debug(f'朋友圈页面切换后唤醒 mmui 树失败：{exc!r}')
                 tl = _find_descendant(fresh, lambda c: getattr(c, 'ClassName', '') == 'mmui::TimeLineListView', max_depth=30)
                 if tl is not None:
                     return True
@@ -1451,6 +1460,7 @@ class WeChat(Chat, Listener):
             return True
 
         try:
+            root = _uia.ControlFromHandle(hwnd) or root
             btn = _find_descendant(root, lambda c: getattr(c, 'ControlTypeName', '') in ('ButtonControl', 'TabItemControl', 'ListItemControl')
                                    and (getattr(c, 'Name', '') or '').strip() == '朋友圈')
             if btn is not None:
